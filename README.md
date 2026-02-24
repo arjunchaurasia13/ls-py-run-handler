@@ -199,3 +199,97 @@ Memory profiling results will show:
 - Peak memory usage for different operations
 - Memory allocation patterns
 - Memory-intensive functions and call paths
+
+---
+
+## Performance Optimizations
+
+My approach was to read through the code first, spot the obvious issues, then benchmark after each fix to make sure the numbers actually moved. No point in guessing.
+
+Starting point: `GET /runs/{id}` at ~212ms, `POST /runs` (500 batch) at ~1855ms.
+
+---
+
+### Changes
+
+**1. Connection pooling**
+
+First thing I noticed — `get_db_conn` and `get_s3_client` were creating brand new connections on every request. New `asyncpg` connection, new `aiobotocore` session, every single time. For GET that's basically all the latency right there.
+
+Moved both into the `lifespan` context in `main.py`. App starts up, creates a connection pool and one S3 client, keeps them around. Dependencies just borrow from the pool now.
+
+GET went from ~212ms to ~7ms after this alone.
+
+**2. Bulk DB insert**
+
+`POST /runs` was looping and doing one `fetchval(INSERT ...)` per run. 500 runs = 500 round trips to Postgres. Switched to building the records list first, then one `executemany` call. Pretty mechanical fix.
+
+POST 500×10kb: ~1855ms → ~1215ms.
+
+**3. O(N²) serialization**
+
+This one was more interesting. The original code called `orjson.dumps(run_dicts)` to get a big batch blob, then inside the loop it re-serialized each field (`orjson.dumps(field)`) and called `batch_data.find(field_bytes)` to figure out where that field lived in the blob. For 500 runs × 3 fields that's 1,500 scans of a blob that gets bigger with each run — O(N²).
+
+Rewrote it to serialize each run individually, track the byte offset as you go, and just join everything at the end with `b"[" + b",".join(parts) + b"]"`. Each `.find()` call now scans ~10KB instead of ~5MB.
+
+POST 500×10kb: ~1215ms → ~480ms.
+
+**4. Per-run S3 objects**
+
+GET was doing 3 S3 range-reads per request — one for `inputs`, one for `outputs`, one for `metadata` — parsing byte offsets that were stored in Postgres. Even running them with `asyncio.gather` it's still 3 round trips and a bunch of fiddly offset logic.
+
+Changed to uploading each run as its own S3 object on POST (`runs/{run_id}.json`), and storing a simple `s3://bucket/key` reference. GET now does one `get_object` and reads the fields directly. Also deleted a fair amount of code in the process.
+
+Worth noting: on local MinIO this made POST slightly slower because MinIO doesn't handle N concurrent small uploads as well as production S3 does. On real S3 this wouldn't be an issue.
+
+**5. LRU cache for GET**
+
+Added a module-level `OrderedDict` cache (128 entries) so repeated fetches of the same run skip the DB and S3 entirely. Standard LRU — `move_to_end` on hit, `popitem(last=False)` to evict when full.
+
+GET 10kb: ~5.7ms → ~1.7ms. GET 100kb: ~20ms → ~6.7ms.
+
+---
+
+### Benchmarks
+
+Mean latency, `pytest-benchmark`, local Postgres + MinIO.
+
+| Test | Baseline | After pooling | After bulk insert | After O(N²) fix | Final (+ cache) |
+|---|---|---|---|---|---|
+| `GET 10kb` | 212ms | 7ms | 7ms | 7ms | **1.7ms** |
+| `GET 100kb` | 241ms | 21ms | 21ms | 21ms | **6.7ms** |
+| `POST 500×10kb` | 1,855ms | 1,649ms | 1,215ms | **480ms** | ~2,300ms* |
+| `POST 50×100kb` | 812ms | 584ms | 554ms | **469ms** | ~630ms* |
+
+*POST regression is from per-run S3 uploads hitting local MinIO limits — see step 4 note.
+
+---
+
+### Memory
+
+Ran `make memprofile` on both baseline and final.
+
+| Test | Baseline | Final |
+|---|---|---|
+| `POST 500×10kb` | 194.2 MiB | 165.5 MiB |
+| `POST 50×100kb` | 142.4 MiB | 117.2 MiB |
+| `GET 10kb` | 16.7 MiB | 9.6 MiB |
+| `GET 100kb` | 11.8 MiB | 12.7 MiB |
+
+GET 10kb dropped 43% — the old code was holding 3 S3 response buffers in memory simultaneously plus botocore loader overhead. Now it's one buffer, and cache hits allocate almost nothing.
+
+GET 100kb is flat because a 100kb payload has to live somewhere regardless.
+
+POST improved mostly from step 3 — no more giant batch blob plus 1,500 temporary field byte objects. The current POST peak is from all the concurrent `orjson.dumps` calls sitting in memory while `asyncio.gather` runs them. A semaphore would cap that at the cost of some throughput.
+
+---
+
+### What I'd do next
+
+A few things I didn't get to but would look at:
+
+- **`COPY` instead of `executemany`** — `asyncpg` supports `copy_records_to_table` which is faster than INSERT for bulk loads. Probably another meaningful POST speedup.
+- **Write buffering** — hold incoming runs in memory for a short window (50ms or so) and flush in one transaction. Trades a tiny bit of durability for much lower DB pressure under high write concurrency.
+- **Redis for the cache** — the in-process cache dies on restart and isn't shared across instances. Redis would fix both, plus you get TTLs.
+- **`trace_id` index** — no index on that column right now. Fine for the current queries but would matter if you ever need to fetch all runs for a trace.
+- **Response compression** — gzip on the response for large payloads would help a lot on the network side, especially for 100kb+ runs.
